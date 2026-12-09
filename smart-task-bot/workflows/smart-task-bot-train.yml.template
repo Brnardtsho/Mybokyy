@@ -1,0 +1,99 @@
+name: Smart Task Bot - Train & Supervise
+
+# تفعيل الجدولة الساعية:
+# 1) ادمج هذا الفرع في main.
+# 2) انسخ هذا الملف إلى `.github/workflows/smart-task-bot-train.yml`
+#    عبر واجهة GitHub (الصلاحية الحالية لا تسمح بالكتابة في workflows).
+# بعدها يعمل كل ساعة عند الدقيقة 17 UTC: اختبارات -> تدريب -> تقرير إشراف -> Artifact.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  push:
+    branches: ["feat/smart-task-bot-day1", "main"]
+    paths:
+      - "smart-task-bot/**"
+      - ".github/workflows/smart-task-bot-train.yml"
+  pull_request:
+    paths:
+      - "smart-task-bot/**"
+      - ".github/workflows/smart-task-bot-train.yml"
+  workflow_dispatch:
+    inputs:
+      epochs:
+        description: "Training epochs"
+        required: false
+        default: "3"
+        type: string
+
+jobs:
+  train-and-supervise:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: smart-task-bot
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (CPU torch)
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -r requirements.txt pytest
+
+      - name: Run tests
+        env:
+          PYTHONPATH: src
+        run: python -m pytest -q
+
+      - name: Train model (smoke, CPU)
+        env:
+          PYTHONPATH: src
+          EPOCHS: "${{ inputs.epochs }}"
+        run: |
+          mkdir -p outputs
+          python -m stb.cli train --epochs "${EPOCHS:-3}" --out outputs/smoke.pt | tee outputs/train.log
+
+      - name: Write training stats
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          s = {"status": "ok"}
+          p = pathlib.Path("outputs/train.log")
+          if p.exists():
+              for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                  if "params=" in line and "final_loss=" in line:
+                      d = dict(x.split("=", 1) for x in line.split() if "=" in x)
+                      s.update({k: d.get(k) for k in ("params", "tokens", "final_loss", "eval_loss")})
+          pathlib.Path("outputs/training-stats.json").write_text(
+              json.dumps(s, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(s)
+          PY
+
+      - name: Hourly supervision report
+        if: always()
+        env:
+          PYTHONPATH: src
+        run: |
+          python scripts/supervise.py --checkpoint outputs/smoke.pt --stats outputs/training-stats.json --report outputs/REPORT.md || true
+          cat outputs/REPORT.md || true
+
+      - name: Upload model + report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-task-bot-model-${{ github.run_number }}
+          path: |
+            smart-task-bot/outputs/smoke.pt
+            smart-task-bot/outputs/smoke.tokenizer.json
+            smart-task-bot/outputs/REPORT.md
+            smart-task-bot/outputs/train.log
+            smart-task-bot/outputs/training-stats.json
+          if-no-files-found: warn
+          retention-days: 30
