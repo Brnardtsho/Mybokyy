@@ -1,0 +1,5 @@
+# Core (train + test)
+torch>=2.0
+pytest>=8.0
+# Optional interfaces (install separately, see README):
+# fastapi, uvicorn, python-telegram-bot
